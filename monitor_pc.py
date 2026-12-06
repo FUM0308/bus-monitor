@@ -56,37 +56,66 @@ def visible_text(page, text, exact=True):
     return page.get_by_text(text, exact=exact).filter(visible=True)
 
 
-def pick_place(page, label, spec):
-    """出発地/到着地の選択: 地方タブ → 都道府県(開閉) → 地名"""
+MODAL_IDS = {"出発地": ("departureModal", "departure"), "到着地": ("arrivalModal", "arrival")}
+
+
+def field_value(page, input_id):
+    try:
+        return page.evaluate("id => (document.getElementById(id) || {}).value || ''", input_id)
+    except Exception:
+        return ""
+
+
+def open_picker_generic(page, label, region_text):
+    """モーダルIDで開けなかった場合の代替手段"""
     label_loc = page.get_by_text(label, exact=True).filter(visible=True).first
-    region = visible_text(page, spec["region"]).first
+    region = visible_text(page, region_text).first
     openers = [
         lambda: label_loc.click(timeout=5000),
         lambda: label_loc.locator("xpath=..").click(timeout=5000),
         lambda: label_loc.locator(
             "xpath=following::*[self::input or self::button or self::a or self::div][1]"
         ).click(timeout=5000),
-        lambda: page.get_by_placeholder(re.compile("出発地|到着地|選択")).first.click(timeout=5000),
     ]
-    opened = False
     for op in openers:
         try:
             op()
             region.wait_for(timeout=4000)
-            opened = True
-            break
+            return
         except Exception:
             continue
-    if not opened:
-        raise RuntimeError(f"{label}の選択画面を開けませんでした")
-    region.click()
+    raise RuntimeError(f"{label}の選択画面を開けませんでした")
+
+
+def pick_place(page, label, spec):
+    """出発地/到着地の選択: 地方タブ → 都道府県(開閉) → 地名"""
+    modal_id, input_id = MODAL_IDS[label]
+    modal = page.locator(f"#{modal_id}")
+    scope = page
+    try:
+        # 前の選択のあとで自動的に開いている場合はそのまま使う
+        if modal.count() == 0 or not modal.first.is_visible():
+            page.locator(f'[data-toggle="{modal_id}"]').first.click(timeout=8000)
+        modal.first.wait_for(state="visible", timeout=8000)
+        scope = modal.first
+    except Exception:
+        log(f"{label}: 画面IDで開けなかったので代替の方法を試します")
+        scope = page
+        open_picker_generic(page, label, spec["region"])
+    region = scope.get_by_text(spec["region"], exact=True).filter(visible=True).first
+    region.click(timeout=8000)
     page.wait_for_timeout(500)
-    if visible_text(page, spec["place"]).count() == 0:
-        pref = page.get_by_text(re.compile(rf"^{spec['pref']}(（.*）)?$")).filter(visible=True).first
-        pref.click()
+    place_loc = scope.get_by_text(spec["place"], exact=True).filter(visible=True)
+    if place_loc.count() == 0:
+        pref = scope.get_by_text(re.compile(rf"^{spec['pref']}(（.*）)?$")).filter(visible=True).first
+        pref.click(timeout=8000)
         page.wait_for_timeout(500)
-    visible_text(page, spec["place"]).first.click()
-    page.wait_for_timeout(800)
+    scope.get_by_text(spec["place"], exact=True).filter(visible=True).first.click(timeout=8000)
+    page.wait_for_timeout(1000)
+    val = field_value(page, input_id)
+    log(f"{label}の入力値: {val!r}")
+    if not val:
+        raise RuntimeError(f"{label}を選んでも入力されませんでした")
 
 
 def open_calendar(page):
@@ -173,6 +202,13 @@ def log_form_html(page):
         }""")
         for h in items:
             log("FORM HTML:", h.replace("\n", " "))
+        st = page.evaluate("""() => ({
+            dep: (document.getElementById('departure') || {}).value,
+            arr: (document.getElementById('arrival') || {}).value,
+            modals: [...document.querySelectorAll('[id$="Modal"]')].map(
+              e => e.id + ':' + (e.offsetParent !== null ? 'visible' : 'hidden'))
+        })""")
+        log("STATE:", json.dumps(st, ensure_ascii=False))
     except Exception as e:
         log("FORM HTML 取得失敗:", e)
 
