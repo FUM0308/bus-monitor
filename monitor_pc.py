@@ -1,0 +1,231 @@
+"""高速バスネット 空席監視(パソコン版)
+
+使い方:
+  python monitor_pc.py --once --show   # 試運転(ブラウザの動きが見えます・1回だけ)
+  python monitor_pc.py                 # 本番(config_pc.json の間隔で繰り返し)
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import time
+import urllib.request
+
+from playwright.sync_api import sync_playwright
+
+URL = "https://www.kousokubus.net/"
+JST = dt.timezone(dt.timedelta(hours=9))
+BASE = os.path.dirname(os.path.abspath(__file__))
+STATE_PATH = os.path.join(BASE, "state_pc.json")
+UNAVAILABLE = ["空席なし", "満席", "受付終了", "発売終了", "販売終了"]
+
+cfg = json.load(open(os.path.join(BASE, "config_pc.json"), encoding="utf-8"))
+
+
+class Blocked(Exception):
+    pass
+
+
+def log(*a):
+    print(dt.datetime.now(JST).strftime("%m/%d %H:%M:%S"), *a, flush=True)
+
+
+# ---------- 通知(Discord) ----------
+def webhook_url():
+    u = os.environ.get("DISCORD_WEBHOOK_URL")
+    p = os.path.join(BASE, "webhook.txt")
+    if not u and os.path.exists(p):
+        u = open(p, encoding="utf-8").read().strip()
+    return u
+
+
+def notify(title, message):
+    url = webhook_url()
+    if not url:
+        log("(webhook未設定)", title, message)
+        return
+    body = json.dumps({"content": f"**{title}**\n{message}\n{URL}"}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={
+        "Content-Type": "application/json", "User-Agent": "bus-monitor/1.0"})
+    urllib.request.urlopen(req, timeout=15)
+
+
+# ---------- フォーム操作 ----------
+def visible_text(page, text, exact=True):
+    return page.get_by_text(text, exact=exact).filter(visible=True)
+
+
+def pick_place(page, label, spec):
+    """出発地/到着地の選択: 地方タブ → 都道府県(開閉) → 地名"""
+    label_loc = page.get_by_text(label, exact=True).first
+    label_loc.click()
+    region = visible_text(page, spec["region"]).first
+    try:
+        region.wait_for(timeout=6000)
+    except Exception:
+        # ラベルでは開かなかった場合、右隣の入力欄を押す
+        label_loc.locator("xpath=following-sibling::*[1]").click()
+        region.wait_for(timeout=6000)
+    region.click()
+    page.wait_for_timeout(500)
+    if visible_text(page, spec["place"]).count() == 0:
+        pref = page.get_by_text(re.compile(rf"^{spec['pref']}(（.*）)?$")).filter(visible=True).first
+        pref.click()
+        page.wait_for_timeout(500)
+    visible_text(page, spec["place"]).first.click()
+    page.wait_for_timeout(800)
+
+
+def open_calendar(page):
+    for loc in (page.get_by_placeholder("出発日"), page.get_by_text("出発日", exact=True)):
+        try:
+            loc.filter(visible=True).first.click(timeout=3000)
+            page.get_by_text("行きの出発日").first.wait_for(timeout=4000)
+            return
+        except Exception:
+            continue
+    raise RuntimeError("出発日のカレンダーを開けませんでした")
+
+
+def click_next_month(page):
+    for sel in ['[aria-label*="次"]', '[class*="next" i]', '[class*="arrow" i]', "text=→"]:
+        loc = page.locator(sel).filter(visible=True)
+        if loc.count():
+            loc.first.click()
+            page.wait_for_timeout(400)
+            return
+    raise RuntimeError("カレンダーの「次の月」ボタンが見つかりません")
+
+
+def set_date(page, d):
+    open_calendar(page)
+    for _ in range(14):
+        has_year = page.get_by_text(f"{d.year}年").filter(visible=True).count() > 0
+        has_month = page.get_by_text(re.compile(rf"(?<!\d){d.month}月")).filter(visible=True).count() > 0
+        if has_year and has_month:
+            break
+        click_next_month(page)
+    visible_text(page, str(d.day)).last.click()
+    page.wait_for_timeout(800)
+
+
+def fetch_text(page, d):
+    resp = page.goto(cfg.get("start_url", URL), wait_until="networkidle", timeout=60000)
+    status = resp.status if resp else None
+    head = page.inner_text("body")[:200]
+    if (status and status >= 400) or "エラー" in page.title() or "メンテナンス" in head:
+        raise Blocked(f"サイトに入れません (HTTP {status} / {page.title()})")
+    page.get_by_text("片道", exact=True).first.click()
+    pick_place(page, "出発地", cfg["from"])
+    pick_place(page, "到着地", cfg["to"])
+    set_date(page, d)
+    page.get_by_text("この条件で検索する").first.click()
+    page.wait_for_function(
+        "() => /運賃確認|見つかりません|ありません/.test(document.body.innerText)",
+        timeout=30000)
+    page.wait_for_timeout(1500)
+    return page.inner_text("body")
+
+
+def parse(text):
+    result = {}
+    for seg in text.split("運賃確認・ご予約はこちら")[:-1]:
+        m = re.search(r"(\d{1,2}):(\d{2})", seg)
+        if not m:
+            continue
+        dep = f"{int(m.group(1)):02d}:{m.group(2)}"
+        seats = re.search(r"残り\s*\d+\s*席", seg)
+        if any(u in seg for u in UNAVAILABLE):
+            avail = False
+        elif seats or "空席" in seg:
+            avail = True
+        else:
+            avail = None
+        result[dep] = (avail, seats.group(0) if seats else "")
+    return result
+
+
+# ---------- 実行 ----------
+def load_state():
+    if os.path.exists(STATE_PATH):
+        return json.load(open(STATE_PATH, encoding="utf-8"))
+    return {}
+
+
+def save_state(state):
+    json.dump(state, open(STATE_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def run_once(p, show):
+    state = load_state()
+    today = dt.datetime.now(JST).date()
+    dates = [dt.date.fromisoformat(x) for x in cfg["dates"]]
+    dates = [d for d in dates if d >= today]
+    try:
+        browser = p.chromium.launch(channel="msedge", headless=not show)
+    except Exception:
+        browser = p.chromium.launch(headless=not show)
+    ctx = browser.new_context(viewport={"width": 390, "height": 844},
+                              locale="ja-JP", timezone_id="Asia/Tokyo")
+    error_msg = None
+    for d in dates:
+        page = ctx.new_page()
+        try:
+            found = parse(fetch_text(page, d))
+            log(d, found)
+            for t in cfg["times"]:
+                avail, seats = found.get(t, (None, ""))
+                key = f"{d.isoformat()}_{t}"
+                if avail is None:
+                    log(f"{key}: 便が見つからない/判定不能")
+                    continue
+                if avail and not state.get(key, False):
+                    notify("🚌 空席が出ました",
+                           f"{d.month}/{d.day} {t}発 新宿→草津温泉 {seats}")
+                state[key] = avail
+        except Blocked as e:
+            error_msg = str(e)
+            log("ブロック:", e)
+            page.close()
+            break
+        except Exception as e:
+            error_msg = f"{d}: {e}"
+            log("エラー:", e)
+            shot = os.path.join(BASE, f"debug_{dt.datetime.now(JST):%H%M%S}.png")
+            try:
+                log("PAGE TITLE:", page.title())
+                log("PAGE TEXT:", page.inner_text("body")[:400].replace("\n", " / "))
+                page.screenshot(path=shot, full_page=True)
+                log("画面を保存しました:", shot)
+            except Exception:
+                pass
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+        time.sleep(3)
+    browser.close()
+    if error_msg and state.get("_error_day") != today.isoformat():
+        notify("⚠️ バス監視エラー", error_msg[:300])
+        state["_error_day"] = today.isoformat()
+    save_state(state)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true", help="1回だけ実行")
+    ap.add_argument("--show", action="store_true", help="ブラウザを表示")
+    args = ap.parse_args()
+    interval = max(10, int(cfg.get("interval_minutes", 10)))
+    with sync_playwright() as p:
+        while True:
+            run_once(p, args.show)
+            if args.once:
+                break
+            log(f"{interval}分後に再確認します")
+            time.sleep(interval * 60)
+
+
+main()
