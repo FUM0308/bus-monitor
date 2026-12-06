@@ -58,15 +58,27 @@ def visible_text(page, text, exact=True):
 
 def pick_place(page, label, spec):
     """出発地/到着地の選択: 地方タブ → 都道府県(開閉) → 地名"""
-    label_loc = page.get_by_text(label, exact=True).first
-    label_loc.click()
+    label_loc = page.get_by_text(label, exact=True).filter(visible=True).first
     region = visible_text(page, spec["region"]).first
-    try:
-        region.wait_for(timeout=6000)
-    except Exception:
-        # ラベルでは開かなかった場合、右隣の入力欄を押す
-        label_loc.locator("xpath=following-sibling::*[1]").click()
-        region.wait_for(timeout=6000)
+    openers = [
+        lambda: label_loc.click(timeout=5000),
+        lambda: label_loc.locator("xpath=..").click(timeout=5000),
+        lambda: label_loc.locator(
+            "xpath=following::*[self::input or self::button or self::a or self::div][1]"
+        ).click(timeout=5000),
+        lambda: page.get_by_placeholder(re.compile("出発地|到着地|選択")).first.click(timeout=5000),
+    ]
+    opened = False
+    for op in openers:
+        try:
+            op()
+            region.wait_for(timeout=4000)
+            opened = True
+            break
+        except Exception:
+            continue
+    if not opened:
+        raise RuntimeError(f"{label}の選択画面を開けませんでした")
     region.click()
     page.wait_for_timeout(500)
     if visible_text(page, spec["place"]).count() == 0:
@@ -146,6 +158,25 @@ def parse(text):
     return result
 
 
+def log_form_html(page):
+    try:
+        items = page.evaluate("""() => {
+          const out = [];
+          for (const el of document.querySelectorAll('*')) {
+            if (el.children.length === 0 && ['出発地','到着地','出発日'].includes(el.textContent.trim())) {
+              let p = el;
+              for (let i = 0; i < 2 && p.parentElement; i++) p = p.parentElement;
+              out.push(p.outerHTML.slice(0, 700));
+            }
+          }
+          return out.slice(0, 4);
+        }""")
+        for h in items:
+            log("FORM HTML:", h.replace("\n", " "))
+    except Exception as e:
+        log("FORM HTML 取得失敗:", e)
+
+
 # ---------- 実行 ----------
 def load_state():
     if os.path.exists(STATE_PATH):
@@ -192,6 +223,7 @@ def run_once(p, show):
         except Exception as e:
             error_msg = f"{d}: {e}"
             log("エラー:", e)
+            log_form_html(page)
             shot = os.path.join(BASE, f"debug_{dt.datetime.now(JST):%H%M%S}.png")
             try:
                 log("PAGE TITLE:", page.title())
@@ -211,6 +243,7 @@ def run_once(p, show):
         notify("⚠️ バス監視エラー", error_msg[:300])
         state["_error_day"] = today.isoformat()
     save_state(state)
+    return error_msg
 
 
 def main():
@@ -221,8 +254,10 @@ def main():
     interval = max(10, int(cfg.get("interval_minutes", 10)))
     with sync_playwright() as p:
         while True:
-            run_once(p, args.show)
+            err = run_once(p, args.show)
             if args.once:
+                if err:
+                    raise SystemExit(1)
                 break
             log(f"{interval}分後に再確認します")
             time.sleep(interval * 60)
