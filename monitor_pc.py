@@ -118,14 +118,29 @@ def pick_place(page, label, spec):
         raise RuntimeError(f"{label}を選んでも入力されませんでした")
 
 
+def calendar_visible(page):
+    pat = re.compile(r"行きの出発日|20\d\d年")
+    return page.get_by_text(pat).filter(visible=True).count() > 0
+
+
 def open_calendar(page):
-    for loc in (page.get_by_placeholder("出発日"), page.get_by_text("出発日", exact=True)):
+    inp = page.locator('input[placeholder="出発日"]').first
+    attempts = [
+        lambda: inp.locator("xpath=ancestor::*[@data-toggle][1]").click(timeout=4000),
+        lambda: inp.click(timeout=4000),
+        lambda: inp.click(force=True, timeout=4000),
+        lambda: inp.dispatch_event("click"),
+        lambda: page.get_by_text("行き", exact=True).first.click(timeout=4000),
+    ]
+    for i, at in enumerate(attempts, 1):
         try:
-            loc.filter(visible=True).first.click(timeout=3000)
-            page.get_by_text("行きの出発日").first.wait_for(timeout=4000)
-            return
-        except Exception:
-            continue
+            at()
+            page.wait_for_timeout(1200)
+            if calendar_visible(page):
+                log(f"カレンダーを開けました(方法{i})")
+                return
+        except Exception as e:
+            log(f"カレンダーを開く方法{i}は失敗: {str(e)[:80]}")
     raise RuntimeError("出発日のカレンダーを開けませんでした")
 
 
@@ -209,6 +224,20 @@ def log_form_html(page):
               e => e.id + ':' + (e.offsetParent !== null ? 'visible' : 'hidden'))
         })""")
         log("STATE:", json.dumps(st, ensure_ascii=False))
+        info = page.evaluate("""() => ({
+            inputs: [...document.querySelectorAll('input')].map(e => ({
+              id: e.id, ph: e.placeholder, ro: e.readOnly, dis: e.disabled, type: e.type,
+              vis: e.offsetParent !== null,
+              toggle: (e.closest('[data-toggle]') || {getAttribute: () => null}).getAttribute('data-toggle')
+            })).slice(0, 12),
+            toggles: [...document.querySelectorAll('[data-toggle]')].map(
+              e => (e.getAttribute('data-toggle') || '') + '|' + e.id + '|' + String(e.className).slice(0, 40)).slice(0, 12),
+            dialogs: [...document.querySelectorAll('.modal, [role=dialog], [class*=calendar], [class*=datepicker]')]
+              .filter(e => e.offsetParent !== null)
+              .map(e => (e.id || String(e.className).slice(0, 30)) + ': ' + e.innerText.slice(0, 120).replace(/\\n/g, ' '))
+              .slice(0, 4)
+        })""")
+        log("DATE INFO:", json.dumps(info, ensure_ascii=False))
     except Exception as e:
         log("FORM HTML 取得失敗:", e)
 
