@@ -300,7 +300,19 @@ def save_state(state):
     json.dump(state, open(STATE_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 
+def in_maintenance(now):
+    """サイトのメンテナンス(1:00〜5:00)の前後に余裕を持たせてスキップ"""
+    start = cfg.get("skip_from", "00:55")
+    end = cfg.get("skip_until", "05:05")
+    to_min = lambda t: int(t.split(":")[0]) * 60 + int(t.split(":")[1])
+    m = now.hour * 60 + now.minute
+    return to_min(start) <= m < to_min(end)
+
+
 def run_once(p, show):
+    if in_maintenance(dt.datetime.now(JST)):
+        log("サイトのメンテナンス時間帯のため、確認をスキップします")
+        return None
     state = load_state()
     today = dt.datetime.now(JST).date()
     dates = [dt.date.fromisoformat(x) for x in cfg["dates"]]
