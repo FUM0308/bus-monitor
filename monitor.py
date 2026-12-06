@@ -54,8 +54,9 @@ def set_date(page, d):
 
 
 def fetch_text(page, d):
-    page.goto(URL, wait_until="networkidle", timeout=60000)
-    page.get_by_text("片道", exact=True).first.click()
+    resp = page.goto(URL, wait_until="networkidle", timeout=60000)
+    print("HTTP STATUS:", resp.status if resp else None, "URL:", page.url)
+    page.get_by_text("片道", exact=True).first.click(timeout=15000)
     choose_place(page, "出発地", cfg["from"])
     choose_place(page, "到着地", cfg["to"])
     set_date(page, d)
@@ -90,6 +91,9 @@ def dump(page):
     try:
         page.screenshot(path="debug.png", full_page=True)
         open("debug.html", "w", encoding="utf-8").write(page.content())
+        print("PAGE TITLE:", page.title())
+        print("PAGE TEXT:", page.inner_text("body")[:600].replace("\n", " / "))
+        print("HTML LENGTH:", len(page.content()))
         info = page.evaluate("""() => [...document.querySelectorAll('input,select,button')].map(e => ({
             tag: e.tagName, type: e.type, name: e.name, id: e.id, ph: e.placeholder,
             ro: e.readOnly, val: e.value, txt: (e.innerText || '').slice(0, 20)}))""")
