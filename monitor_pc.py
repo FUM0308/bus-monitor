@@ -118,28 +118,61 @@ def pick_place(page, label, spec):
         raise RuntimeError(f"{label}を選んでも入力されませんでした")
 
 
+def datepicker_status(page):
+    try:
+        return page.evaluate("""() => {
+          const out = [];
+          for (const e of document.querySelectorAll('.datepicker-header')) {
+            const r = e.getBoundingClientRect();
+            const cs = getComputedStyle(e);
+            out.push({display: cs.display, vis: cs.visibility, w: Math.round(r.width), h: Math.round(r.height)});
+          }
+          return out;
+        }""")
+    except Exception:
+        return []
+
+
 def calendar_visible(page):
-    return (page.locator(".datepicker-header").filter(visible=True).count() > 0
-            or page.get_by_text("の出発日").filter(visible=True).count() > 0)
+    return any(x["w"] > 0 and x["h"] > 0 and x["display"] != "none" and x["vis"] != "hidden"
+               for x in datepicker_status(page))
 
 
 def open_calendar(page):
     src = page.locator("#from")
     attempts = [
-        lambda: src.click(force=True, timeout=4000),
-        lambda: src.dispatch_event("click"),
-        lambda: page.locator('[class*="icon-calendar"]').filter(visible=True).first.click(timeout=4000),
+        ("強制クリック", lambda: src.click(force=True, timeout=4000)),
+        ("click送信", lambda: src.dispatch_event("click")),
+        ("親要素クリック", lambda: src.locator("xpath=..").click(force=True, timeout=4000)),
     ]
-    for i, at in enumerate(attempts, 1):
+    for name, at in attempts:
         try:
             at()
-            page.wait_for_timeout(1200)
-            if calendar_visible(page):
-                log(f"カレンダーを開けました(方法{i})")
-                return
         except Exception as e:
-            log(f"カレンダーを開く方法{i}は失敗: {str(e)[:80]}")
+            log(f"カレンダー: {name}は失敗: {str(e)[:60]}")
+            continue
+        for _ in range(8):  # 最大8秒、表示を待つ
+            page.wait_for_timeout(1000)
+            if calendar_visible(page):
+                log(f"カレンダーを開けました({name})")
+                return
+        log(f"カレンダー: {name}後も表示されず status={datepicker_status(page)}")
     raise RuntimeError("出発日のカレンダーを開けませんでした")
+
+
+def click_day_js(page, day):
+    return page.evaluate("""(day) => {
+      const hdr = [...document.querySelectorAll('.datepicker-header')].find(e => {
+        const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+      if (!hdr) return 'no-header';
+      const root = (hdr.parentElement && hdr.parentElement.closest('[class*="datepicker"], .modal, [role="dialog"]')) || document.body;
+      const cands = [...root.querySelectorAll('*')]
+        .filter(e => e.children.length === 0 && e.textContent.trim() === String(day))
+        .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+      if (!cands.length) return 'no-day';
+      cands[cands.length - 1].click();
+      return 'clicked';
+    }""", day)
 
 
 def click_next_month(page):
@@ -159,7 +192,14 @@ def set_date(page, d):
     ahead = (d.year - today.year) * 12 + (d.month - today.month)
     for _ in range(max(0, ahead)):
         click_next_month(page)
-    visible_text(page, str(d.day)).last.click(timeout=8000)
+    loc = visible_text(page, str(d.day))
+    if loc.count() > 0:
+        loc.last.click(timeout=8000)
+    else:
+        res = click_day_js(page, d.day)
+        log("日付クリック(JS):", res)
+        if res != "clicked":
+            raise RuntimeError(f"{d.day}日を選べませんでした({res})")
     page.wait_for_timeout(1000)
     val = field_value(page, "from")
     log("出発日の入力値:", repr(val))
