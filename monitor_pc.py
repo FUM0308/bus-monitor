@@ -119,18 +119,16 @@ def pick_place(page, label, spec):
 
 
 def calendar_visible(page):
-    pat = re.compile(r"行きの出発日|20\d\d年")
-    return page.get_by_text(pat).filter(visible=True).count() > 0
+    return (page.locator(".datepicker-header").filter(visible=True).count() > 0
+            or page.get_by_text("の出発日").filter(visible=True).count() > 0)
 
 
 def open_calendar(page):
-    inp = page.locator('input[placeholder="出発日"]').first
+    src = page.locator("#from")
     attempts = [
-        lambda: inp.locator("xpath=ancestor::*[@data-toggle][1]").click(timeout=4000),
-        lambda: inp.click(timeout=4000),
-        lambda: inp.click(force=True, timeout=4000),
-        lambda: inp.dispatch_event("click"),
-        lambda: page.get_by_text("行き", exact=True).first.click(timeout=4000),
+        lambda: src.click(force=True, timeout=4000),
+        lambda: src.dispatch_event("click"),
+        lambda: page.locator('[class*="icon-calendar"]').filter(visible=True).first.click(timeout=4000),
     ]
     for i, at in enumerate(attempts, 1):
         try:
@@ -156,14 +154,17 @@ def click_next_month(page):
 
 def set_date(page, d):
     open_calendar(page)
-    for _ in range(14):
-        has_year = page.get_by_text(f"{d.year}年").filter(visible=True).count() > 0
-        has_month = page.get_by_text(re.compile(rf"(?<!\d){d.month}月")).filter(visible=True).count() > 0
-        if has_year and has_month:
-            break
+    today = dt.datetime.now(JST).date()
+    # カレンダーは今月から始まるので、先の月なら月数ぶん「次」を押す
+    ahead = (d.year - today.year) * 12 + (d.month - today.month)
+    for _ in range(max(0, ahead)):
         click_next_month(page)
-    visible_text(page, str(d.day)).last.click()
-    page.wait_for_timeout(800)
+    visible_text(page, str(d.day)).last.click(timeout=8000)
+    page.wait_for_timeout(1000)
+    val = field_value(page, "from")
+    log("出発日の入力値:", repr(val))
+    if not val:
+        raise RuntimeError("出発日を選んでも入力されませんでした")
 
 
 def fetch_text(page, d):
@@ -177,6 +178,11 @@ def fetch_text(page, d):
     pick_place(page, "到着地", cfg["to"])
     set_date(page, d)
     page.get_by_text("この条件で検索する").first.click()
+    try:
+        page.wait_for_load_state("networkidle", timeout=30000)
+    except Exception:
+        pass
+    page.wait_for_timeout(2000)
     page.wait_for_function(
         "() => /運賃確認|見つかりません|ありません/.test(document.body.innerText)",
         timeout=30000)
@@ -232,6 +238,7 @@ def log_form_html(page):
             })).slice(0, 12),
             toggles: [...document.querySelectorAll('[data-toggle]')].map(
               e => (e.getAttribute('data-toggle') || '') + '|' + e.id + '|' + String(e.className).slice(0, 40)).slice(0, 12),
+            cal: (((document.querySelector('.datepicker-header') || {}).parentElement || {}).parentElement || {outerHTML: ''}).outerHTML.replace(/\\s+/g, ' ').slice(0, 1200),
             dialogs: [...document.querySelectorAll('.modal, [role=dialog], [class*=calendar], [class*=datepicker]')]
               .filter(e => e.offsetParent !== null)
               .map(e => (e.id || String(e.className).slice(0, 30)) + ': ' + e.innerText.slice(0, 120).replace(/\\n/g, ' '))
